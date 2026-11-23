@@ -2172,6 +2172,11 @@ def builtin_display_state():
     ids, count = (ctypes.c_uint32 * 16)(), ctypes.c_uint32(0)
     if cg.CGGetActiveDisplayList(16, ids, ctypes.byref(count)):
         return "unknown"
+    # No active display at all: the lid is closed with nothing attached and the Mac is asleep
+    # (or in a dark wake). Nothing is shown, so this is not a change worth restarting
+    # MenuBarAgent for, and on opening the lid the state matches the patches again.
+    if count.value == 0:
+        return "unknown"
     for i in range(count.value):
         if cg.CGDisplayIsBuiltin(ids[i]):
             r = cg.CGDisplayBounds(ids[i])
