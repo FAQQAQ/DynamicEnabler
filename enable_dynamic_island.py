@@ -23,6 +23,9 @@ Overview
      Layout "below" keeps the stock 59 pt sensor hidden inside the notch and moves expanded
      presentations below the notch instead. Layout "classic" only performs the activation; it is
      used automatically when no display with a notch is active.
+     Layout "menubar" centers a 59 pt wide virtual sensor in a 30 pt menu bar with custom top and
+     bottom gaps. It uses each island display's width and works without a physical notch. It is
+     meant for Macs without a notch, such as Mac mini, iMac and Mac Studio.
      With the island at the top edge, a small module loaded into MenuBarAgent also makes the
      topmost row of pixels clickable (see "Top edge clicks" below).
 
@@ -90,8 +93,9 @@ Notes
 
 Usage
   python3 enable_dynamic_island.py                      interactive setup
-  python3 enable_dynamic_island.py --enable [--autostart | --no-autostart] [--layout notch|below|classic]
+  python3 enable_dynamic_island.py --enable [--autostart | --no-autostart] [--layout notch|below|classic|menubar]
                                    [--restart-siri | --no-restart-siri] [--displays main|all|secondary]
+                                   [--menubar-insets TOP BOTTOM]
   python3 enable_dynamic_island.py --disable
 """
 
@@ -129,7 +133,9 @@ WATCHER_LABEL = "local.dynamic-island.watcher"
 REAPPLY_LABEL = "local.dynamic-island.reapply"
 AUTOSTART_LABEL = "local.dynamic-island.autostart"
 AUTOSTART_PLIST = os.path.expanduser(f"~/Library/LaunchAgents/{AUTOSTART_LABEL}.plist")
-LAYOUTS = ("notch", "below", "classic")
+LAYOUTS = ("notch", "below", "classic", "menubar")
+MENUBAR_SENSOR_WIDTH = 59.0
+MENUBAR_HEIGHT = 30.0
 # launchd jobs use the Apple-signed interpreter from the Command Line Tools. macOS lists background
 # items under the signer of their executable; a python.org build would appear under its developer.
 PYTHON = "/usr/bin/python3"
@@ -367,6 +373,8 @@ EPILOGUE = [0xA8C17BFD, 0xD65F03C0]  # ldp x29, x30, [sp], #16 ; ret
 # getter caves change those and pass stock rectangles through unchanged.
 
 PACIBSP = 0xD503237F
+PACIBSPPC = 0xDAC1A7FE
+FUNCTION_PROLOGUES = (PACIBSP, PACIBSPPC)
 STOCK_SENSOR_W = 59.0
 STOCK_MAX_W = 408.0     # widest island (compact and expanded) around the stock 59 pt sensor
 # The gap that the system reports between the two menu bar areas is slightly wider than the
@@ -400,13 +408,32 @@ VERIFIED_BUILDS = {
 }
 
 
-def arm64e_slice(fat, path="MenuBarAgent"):
-    nfat = struct.unpack(">I", fat[4:8])[0]
-    for i in range(nfat):
-        cpu, sub, off, size, _ = struct.unpack(">iiIII", fat[8 + 20 * i: 28 + 20 * i])
-        if cpu == 0x0100000C and (sub & 0xFF) == 2:
-            return fat[off: off + size]
-    fail(f"{path} has no arm64e slice.")
+def arm64e_slice(path):
+    """Reads the Mach-O slice macOS selects for this executable, including arm64e.x1."""
+    swift = r'''
+import Darwin
+typealias BestSlice = @convention(c) (
+    UnsafePointer<CChar>, @convention(block) (UnsafeRawPointer, UInt64, Int) -> Void
+) -> Int32
+let bestSlice = unsafeBitCast(dlsym(dlopen(nil, RTLD_NOW), "macho_best_slice"), to: BestSlice.self)
+let status = CommandLine.arguments[1].withCString { path in
+    bestSlice(path) { header, offset, size in
+        let cpu = header.load(fromByteOffset: 4, as: UInt32.self)
+        let subtype = header.load(fromByteOffset: 8, as: UInt32.self) & 0xffffff
+        print(offset, size, cpu, subtype)
+    }
+}
+exit(status)
+'''
+    output = run("xcrun", "swift", "-e", swift, path)
+    if output.returncode:
+        fail(f"Could not determine the executable slice for {path}: {output.stdout.strip()}")
+    offset, size, cpu, subtype = map(int, output.stdout.split())
+    if cpu != 0x0100000C or subtype not in (2, 12):
+        fail(f"The executable slice for {path} is not arm64e or arm64e.x1.")
+    with open(path, "rb") as f:
+        f.seek(offset)
+        return f.read(size)
 
 
 class SignatureError(Exception):
@@ -510,7 +537,7 @@ class MachO:
         return all(self.w(addr + 4 * i) & m == v for i, (v, m) in enumerate(masked))
 
     def function_start(self, addr):
-        while addr > self.t0 and self.w(addr) != PACIBSP:
+        while addr > self.t0 and self.w(addr) not in FUNCTION_PROLOGUES:
             addr -= 4
         return addr
 
@@ -576,11 +603,11 @@ def locate_sites(image):
                    (0x35000008, 0xFF00001F)]
     s.getter_a = one("sensor getter A", [
         a - 4 for a in m.find(PROLOGUE)
-        if m.w(a - 4) == PACIBSP and m.match(a + 8, getter_tail)
+        if m.w(a - 4) in FUNCTION_PROLOGUES and m.match(a + 8, getter_tail)
         and any(m.w(x) >> 26 == 0x25 and m.branch_target(x) == s.rect_init for x in range(a + 24, a + 48, 4))])
     s.getter_b = None
     for f in range(s.getter_a + 4, s.getter_a + 0x400, 4):
-        if m.w(f) == PACIBSP and any(m.w(x) == 0xAA1403F3 and m.match(x + 4, getter_tail[:1])
+        if m.w(f) in FUNCTION_PROLOGUES and any(m.w(x) == 0xAA1403F3 and m.match(x + 4, getter_tail[:1])
                                      for x in range(f + 4, f + 40, 4)):
             s.getter_b = f
             break
@@ -823,11 +850,10 @@ def multidisplay_patches(image, s, mode):
     return patches, d
 
 
-def build_patches(layout, geometry, displays="main"):
+def build_patches(layout, geometry, displays="main", *, menubar_insets=None):
     """Returns ([(address, original bytes, new bytes)], sites). geometry is the result of
-    notch_geometry() or None; layouts other than "classic" require it."""
-    with open(MENUBARAGENT, "rb") as f:
-        image = arm64e_slice(f.read())
+    notch_geometry() or None; the "notch" and "below" layouts require it."""
+    image = arm64e_slice(MENUBARAGENT)
     s = menubar_sites(image)
     cave0, cave1, cave2, cave3, cave4, cave5, cave6 = s.caves
 
@@ -873,7 +899,27 @@ def build_patches(layout, geometry, displays="main"):
                 patches.append((a, orig_word(a), enc(bl(a, cave4))))
         return patches, s
 
-    assert geometry, "layouts other than classic need the notch geometry"
+    if layout == "menubar":
+        top, bottom = menubar_insets
+        sensor_height = MENUBAR_HEIGHT - (top + bottom)
+        # Rect.init receives (display x + (display width - sensor width) / 2, top inset)
+        # in v0 and (sensor width, sensor height) in v1.
+        sensor = (load_double(8, MENUBAR_SENSOR_WIDTH)
+                  + [fmov_d_x(2, 8), fsub(1, 1, 2), FMOV_D3_HALF, fmul(1, 1, 3), fadd(0, 0, 1)]
+                  + load_double(9, top) + [ins_hi_x(0, 9), fmov_d_x(1, 8)]
+                  + load_double(9, sensor_height) + [ins_hi_x(1, 9)])
+        sensor.append(b(cave1 + 4 * len(sensor), s.rect_init))
+        add_caves({cave1: sensor})
+        patches.append((s.leaf, orig_word(s.leaf), enc(b(s.leaf, cave1))))
+
+        # Fit the compact metrics in the space below the inset. Expanded scenes keep their size.
+        compact_height = struct.pack("<d", MENUBAR_HEIGHT - top)
+        for i in (0, 4):
+            a = s.max_width_literal + 8 + i
+            patches.append((a, orig_word(a), compact_height[i: i + 4]))
+        return patches, s
+
+    assert geometry, "notch and below layouts need the notch geometry"
     real_notch_w, notch_h, screen_w, area_h = geometry
     notch_w = real_notch_w - 2 * NOTCH_MARGIN
     below = layout == "below"
@@ -954,10 +1000,15 @@ def build_patches(layout, geometry, displays="main"):
 MENUBAR_LLDB = r'''
 import json, lldb
 def apply(debugger, command, result, internal_dict):
-    t = debugger.GetSelectedTarget(); p = t.GetProcess(); m = t.GetModuleAtIndex(0); e = lldb.SBError()
-    table = json.load(open(command.strip()))
+    t = debugger.GetSelectedTarget(); p = t.GetProcess(); e = lldb.SBError()
+    m = t.FindModule(t.GetExecutable())
+    payload = json.load(open(command.strip()))
+    actual_uuid = m.GetUUIDString()
+    if actual_uuid != payload["uuid"]:
+        print("Executable UUID mismatch: expected", payload["uuid"], "found", actual_uuid)
+        return
     todo = []
-    for a, o, n in table:
+    for a, o, n in payload["patches"]:
         la = m.ResolveFileAddress(a).GetLoadAddress(t)
         cur = p.ReadMemory(la, 4, e)
         if cur != bytes.fromhex(o) and cur != bytes.fromhex(n):
@@ -972,7 +1023,7 @@ def __lldb_init_module(debugger, d):
 '''
 
 
-def patch_menubar(patches):
+def patch_menubar(patches, image_uuid):
     """Restarts MenuBarAgent and patches the new process before it reads its preferences."""
     pid = menubaragent_pid()
     if not pid:
@@ -984,7 +1035,7 @@ def patch_menubar(patches):
     table = os.path.join(workdir, "patches.json")
     module = os.path.join(workdir, "island_patch.py")
     with open(table, "w") as f:
-        json.dump([[a, o.hex(), n.hex()] for a, o, n in patches], f)
+        json.dump({"uuid": image_uuid, "patches": [[a, o.hex(), n.hex()] for a, o, n in patches]}, f)
     with open(module, "w") as f:
         f.write(MENUBAR_LLDB)
     cmd = ["xcrun", "lldb", "--batch", "-o", f"command script import {module}",
@@ -1728,8 +1779,7 @@ def extra_sites(key):
         _, path, widths, reg, _ = CLIENT_EXTRAS[key]
         sites = []
         try:
-            with open(path, "rb") as f:
-                m = MachO(arm64e_slice(f.read(), os.path.basename(path)))
+            m = MachO(arm64e_slice(path))
             for width in widths:
                 origs = mov_double(reg, width)
                 at = one(f"width {width:g}", m.find([int.from_bytes(bytes.fromhex(h), "little") for h in origs]))
@@ -1863,6 +1913,10 @@ def install(p, addrs, P):
         head = p.ReadMemory(fn, 16, e)
         if not head: continue
         already = head[:8] == TRAMPOLINE
+        if not already and P["lo"] > P["hi"]:
+            # Neutral parameters on a function that was never hooked: nothing to restore.
+            done += 1
+            continue
         if any(fn <= pc < fn + 16 for pc in pcs):
             # A thread is in the first 16 bytes. Never rewrite bytes that are executing; if the
             # function is already hooked it is still in place, so count it rather than failing.
@@ -2319,7 +2373,7 @@ def stop_watcher():
 # Automatic activation at login
 # ---------------------------------------------------------------------------------------------
 
-def install_autostart(layout, watch, restart_siri, displays):
+def install_autostart(layout, watch, restart_siri, displays, *, menubar_insets=None):
     """Copies the script to Application Support and registers a login LaunchAgent."""
     os.makedirs(SUPPORT_DIR, exist_ok=True)
     installed = os.path.join(SUPPORT_DIR, SCRIPT_NAME)
@@ -2327,6 +2381,8 @@ def install_autostart(layout, watch, restart_siri, displays):
         shutil.copy2(os.path.abspath(__file__), installed)
     arguments = [PYTHON, installed, "--login", "--layout", layout, "--displays", displays] + ([] if watch else ["--no-watch"]) \
         + (["--restart-siri"] if restart_siri else [])
+    if layout == "menubar":
+        arguments += ["--menubar-insets", *map(str, menubar_insets)]
     os.makedirs(os.path.dirname(AUTOSTART_PLIST), exist_ok=True)
     with open(AUTOSTART_PLIST, "wb") as f:
         plistlib.dump(launchd_job(AUTOSTART_LABEL, arguments, AUTOSTART_LOG), f)
@@ -2399,17 +2455,17 @@ def restart_siri_ai():
     return "Siri AI was restarted so that it reconnects to the island (Siri AI and Spotlight)."
 
 
-def enable(layout, watch, restart_siri=False, displays="main", report=print):
+def enable(layout, watch, restart_siri=False, displays="main", report=print, *, menubar_insets=None):
     requested = layout
-    geometry = notch_geometry()
-    fallback = layout != "classic" and not geometry
+    geometry = None if layout == "menubar" else notch_geometry()
+    fallback = layout in ("notch", "below") and not geometry
     if fallback:
         # Macs without a notch, a closed lid, or external displays only: the notch layouts have no
         # notch to fit, so the island keeps its stock position below the menu bar. The login item
         # keeps the requested layout and checks again at every login.
         report(f"No active display with a notch was found; using layout \"classic\" instead of \"{layout}\".")
         layout = "classic"
-    patches, sites = build_patches(layout, geometry, displays)
+    patches, sites = build_patches(layout, geometry, displays, menubar_insets=menubar_insets)
     if not sites.verified:
         report(f"Note: this macOS build ({run('sw_vers', '-buildVersion').stdout.strip()}) has not been "
                "tested. The patch sites were located by their code signatures.")
@@ -2420,14 +2476,14 @@ def enable(layout, watch, restart_siri=False, displays="main", report=print):
     patch_clients(geometry[0] if geometry else 0.0, neutral=layout != "notch", report=report)
 
     report("Restarting and patching MenuBarAgent...")
-    success, output = patch_menubar(patches)
+    success, output = patch_menubar(patches, sites.uuid)
     if not success:
         restore()
         report(output[-2000:])
         fail("The MenuBarAgent patch could not be confirmed. The previous preferences were restored.")
 
     top_hit_note = None
-    if layout != "classic":
+    if layout in ("notch", "below"):
         time.sleep(3)       # let the new MenuBarAgent finish launching before loading the module
         problem = load_top_hit()
         top_hit_note = ("Top-edge click handling is enabled (in memory; debugging rights only)." if not problem else
@@ -2437,7 +2493,7 @@ def enable(layout, watch, restart_siri=False, displays="main", report=print):
 
     stop_watcher()
     watcher_note = None
-    if watch:
+    if watch and layout != "menubar":
         pid = menubaragent_pid()
         watcher_note = (f"Background helper started (log: {WATCHER_LOG})." if pid and start_watcher(pid, requested, layout == "notch", displays)
                         else "The background helper could not be started; clients that start later keep "
@@ -2445,10 +2501,12 @@ def enable(layout, watch, restart_siri=False, displays="main", report=print):
 
     description = {"notch": "expanded presentations wrap around the notch",
                    "below": "expanded presentations are placed below the notch",
+                   "menubar": "inside the menu bar",
                    "classic": "stock position below the menu bar"}[layout]
     report(f"The Dynamic Island is enabled ({description}; {len(patches)} patches).")
     report({"main": "Displays: the main display only.",
-            "all": "Displays: every active display. Displays other than the built-in one use the stock position.",
+            "all": "Displays: every active display." if layout == "menubar" else
+                   "Displays: every active display. Displays other than the built-in one use the stock position.",
             "secondary": "Displays: every display except the main one, which keeps the ordinary menu bar."}[displays])
     if sites.multidisplay and not sites.multidisplay.verified:
         report("Note: the multi-display patch has not been tested on this build.")
@@ -2501,9 +2559,30 @@ def ask(question, options):
         print("Please enter the number of one of the options.")
 
 
+def parse_menubar_insets(values):
+    top, bottom = map(float, values)
+    if not (top >= 0 and bottom >= 0 and top + bottom < MENUBAR_HEIGHT):
+        raise ValueError(f"Gaps must be non-negative and add up to less than {MENUBAR_HEIGHT:g} pt.")
+    return top, bottom
+
+
+def ask_menubar_insets():
+    print(f"Enter the top and bottom gaps for a {MENUBAR_HEIGHT:g} pt menu bar. Examples:\n"
+          "  3 / 3   Smaller, with more space above and below\n"
+          "  2 / 2   Medium, with a gap on both sides\n"
+          "  0 / 0   Full menu bar height")
+    while True:
+        try:
+            return parse_menubar_insets((input("Top gap (pt): "), input("Bottom gap (pt): ")))
+        except EOFError:
+            fail("No menu bar gaps were entered.")
+        except ValueError:
+            print(f"Enter two non-negative numbers that add up to less than {MENUBAR_HEIGHT:g} pt.")
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Enables the macOS 27.3 beta Dynamic Island on MacBook Pro models with a notch.")
+        description="Enables the macOS 27.3 beta Dynamic Island.")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--enable", action="store_true", help="enable the Dynamic Island")
     action.add_argument("--disable", action="store_true",
@@ -2516,10 +2595,13 @@ def parse_args():
     parser.add_argument("--displays", choices=DISPLAY_MODES, default=None,
                         help="main: the island on the main display only (default); all: on every active "
                              "display; secondary: on every display except the main one")
-    parser.add_argument("--layout", choices=LAYOUTS, default="notch",
+    parser.add_argument("--layout", choices=LAYOUTS,
                         help="notch: wrap around the notch (default); below: expanded presentations "
-                             "below the notch; classic: activation only, used automatically when no display "
-                             "with a notch is active")
+                             "below the notch; classic: stock position below the menu bar; "
+                             "menubar: inside the menu bar with custom top and bottom gaps, for Macs "
+                             "without a notch such as Mac mini, iMac and Mac Studio")
+    parser.add_argument("--menubar-insets", nargs=2, metavar=("TOP", "BOTTOM"),
+                        help="top and bottom gaps in points for the menubar layout")
     siri = parser.add_mutually_exclusive_group()
     siri.add_argument("--restart-siri", dest="restart_siri", action="store_true", default=None,
                       help="restart Siri AI after patching so that Siri AI and Spotlight appear in the "
@@ -2534,7 +2616,13 @@ def parse_args():
     parser.add_argument("--reapply", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--login", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--banner-sites", action="store_true", help=argparse.SUPPRESS)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.menubar_insets is not None:
+        try:
+            args.menubar_insets = parse_menubar_insets(args.menubar_insets)
+        except ValueError as error:
+            parser.error(f"--menubar-insets: {error}")
+    return args
 
 
 def login_run(args):
@@ -2550,7 +2638,8 @@ def login_run(args):
         sys.exit(1)
     time.sleep(5)       # let the login session settle before restarting MenuBarAgent
     try:
-        enable(args.layout, not args.no_watch, bool(args.restart_siri), args.displays or "main", report=report)
+        enable(args.layout, not args.no_watch, bool(args.restart_siri), args.displays or "main", report=report,
+               menubar_insets=args.menubar_insets)
     except SystemExit as exc:
         report(str(exc))
         raise
@@ -2562,7 +2651,7 @@ def reapply_run(args):
         log_line(WATCHER_LOG, "[reapply] " + text)
     time.sleep(3)       # let the display configuration settle
     try:
-        enable(args.layout, True, False, args.displays or "main", report=report)
+        enable(args.layout, True, False, args.displays or "main", report=report, menubar_insets=args.menubar_insets)
     except SystemExit as exc:
         report(str(exc))
         raise
@@ -2570,6 +2659,11 @@ def reapply_run(args):
 
 def main():
     args = parse_args()
+    choose_layout = args.layout is None
+    if choose_layout:
+        args.layout = "notch"
+    if args.layout == "menubar" and args.menubar_insets is None and (args.login or args.reapply):
+        args.menubar_insets = (2.0, 2.0)  # Older jobs used fixed gaps and did not pass them.
 
     if args.watcher:
         run_watcher(args.watcher, args.layout, not args.no_client_widths, args.displays or "main")
@@ -2605,6 +2699,18 @@ def main():
         disable()
         return
 
+    if interactive and choose_layout:
+        args.layout = ask("Which Dynamic Island layout should be used?",
+                          [("notch", "Notch: wrap around the physical notch"),
+                           ("below", "Below: expand below the physical notch"),
+                           ("classic", "Classic: use the system position below the menu bar"),
+                           ("menubar", "Menubar: inside the menu bar with custom gaps "
+                                       "(Mac mini, iMac and other Macs without a notch)")])
+    if args.layout == "menubar" and args.menubar_insets is None:
+        if not sys.stdin.isatty():
+            fail("Pass --menubar-insets TOP BOTTOM when using the menubar layout without a terminal.")
+        args.menubar_insets = ask_menubar_insets()
+
     restart_siri = args.restart_siri    # None: keep the login item's setting (non-interactive use only)
     if restart_siri is None and interactive:
         restart_siri = ask("Restart Siri AI so that Siri AI and Spotlight appear in the Dynamic Island?\n"
@@ -2629,13 +2735,14 @@ def main():
                         [(True, "Yes, apply it at login"),
                          (False, "No, apply it only now (run this script again after a restart)")])
 
-    enable(args.layout, not args.no_watch, restart_siri, displays)
+    enable(args.layout, not args.no_watch, restart_siri, displays, menubar_insets=args.menubar_insets)
     if autostart is None:
         autostart = os.path.exists(AUTOSTART_PLIST)
         if autostart:
-            install_autostart(args.layout, not args.no_watch, restart_siri, displays)   # refresh the installed copy
+            install_autostart(args.layout, not args.no_watch, restart_siri, displays,
+                              menubar_insets=args.menubar_insets)  # refresh the installed copy
     elif autostart:
-        install_autostart(args.layout, not args.no_watch, restart_siri, displays)
+        install_autostart(args.layout, not args.no_watch, restart_siri, displays, menubar_insets=args.menubar_insets)
         print(f"Automatic activation at login is enabled (log: {AUTOSTART_LOG}).")
         print("macOS may show a \"Background Items Added\" notification for this login item.")
     elif remove_autostart():
