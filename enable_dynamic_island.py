@@ -2662,8 +2662,6 @@ def main():
     choose_layout = args.layout is None
     if choose_layout:
         args.layout = "notch"
-    if args.layout == "menubar" and args.menubar_insets is None and (args.login or args.reapply):
-        args.menubar_insets = (2.0, 2.0)  # Older jobs used fixed gaps and did not pass them.
 
     if args.watcher:
         run_watcher(args.watcher, args.layout, not args.no_client_widths, args.displays or "main")
